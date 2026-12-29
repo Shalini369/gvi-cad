@@ -24,7 +24,10 @@ WINDOW, HEIGHT, RADIUS = 50, 38, 16
 RIM, FACE, DEPTH, BACK = 5, 2, 6.5, 1.6
 APERTURE, NOTCH = 16, 6.4
 FIT, CLIP_WIDTH, CLIP_T, DETENT = 0.25, 8, 1, 0.4
-ARM, ARM_R, BORE = 145, 5.4, 6
+ARM, ARM_THICK, HINGE_H, EAR_H = 145, 5.2, 9, 5.8
+ARC_LEN, TIP_LEN = 32, 32
+USB_HOLE_W, USB_HOLE_H, USB_WALL = 15, 8, 2
+FRONT_PORT, TIP_PORT = 20, 11.5
 WRAP, DROP, EAR_Y = 7, 22, 8
 OUT = Path(__file__).parent / "output_stl"
 WP = cq.Workplane
@@ -143,6 +146,68 @@ def enclosure():
     return base, lid
 
 
+def ribbon(length, h0, h1, port=None):
+    """Side silhouette in YZ, with tangent transitions into the USB lands."""
+    t = ARM_THICK
+    pad = USB_HOLE_H + 2 * USB_WALL
+    assert USB_WALL >= 1.5
+    if port is None:
+        stations = [(0, h0), (length, h1)]
+    else:
+        half = USB_HOLE_W / 2 + USB_WALL + 1
+        assert half < port <= length - half
+        stations = [(0, h0), (port - half, pad), (port + half, pad), (length, h1)]
+
+    side = WP("YZ", origin=(-t / 2, 0, 0)).moveTo(h0 / 2, 0)
+    for sign in (1, -1):
+        for (z, h), (end, height) in zip(stations, stations[1:]):
+            a, b = sign * h / 2, sign * height / 2
+            mid = (z + end) / 2
+            if a == b:
+                side = side.lineTo(b, end)
+            else:
+                side = side.bezier([(a, mid), (b, mid), (b, end)], includeCurrent=True)
+        if sign == 1:
+            side = side.lineTo(-h1 / 2, length)
+            stations.reverse()
+    arm = side.close().extrude(t).faces("|X").edges("not |Y").fillet(EDGE)
+    if port is not None:
+        cutter = block(0, 0, port - USB_HOLE_W / 2, t + 2, USB_HOLE_H, USB_HOLE_W)
+        before = arm.val().Volume()
+        arm = arm.cut(cutter)
+        assert np.isclose(before - arm.val().Volume(), t * USB_HOLE_H * USB_HOLE_W)
+    return arm
+
+
+def temple(sign):
+    # Bend in a tilted plane, then a straight tip so both plugs pass normally.
+    straight = ARM - ARC_LEN - TIP_LEN
+    offset = np.hypot(WRAP, DROP)
+    low, high = 0, np.pi / 2
+    for _ in range(40):
+        angle = (low + high) / 2
+        radius = ARC_LEN / angle
+        if radius * (1 - np.cos(angle)) + TIP_LEN * np.sin(angle) < offset:
+            low = angle
+        else:
+            high = angle
+    direction = cq.Vector(-sign * WRAP, -DROP, 0).normalized()
+    axis = cq.Vector(0, 0, 1).cross(direction)
+    origin = cq.Vector(0, 0, straight)
+    end = origin + direction * (radius * (1 - np.cos(angle))) + cq.Vector(0, 0, radius * np.sin(angle))
+    arc = cq.Edge.makeTangentArc(origin, (0, 0, 1), end)
+    assert np.isclose(arc.Length(), ARC_LEN)
+    section = WP(origin=origin).rect(ARM_THICK, EAR_H).val()
+    section = section.fillet2D(EDGE, section.Vertices())
+    bend = WP(obj=section).toPending().sweep(arc)
+    front = ribbon(straight, HINGE_H, EAR_H, FRONT_PORT if sign > 0 else None)
+    tip = ribbon(TIP_LEN, EAR_H, USB_HOLE_H + 2 * USB_WALL if sign > 0 else EAR_H,
+                 TIP_LEN - TIP_PORT if sign > 0 else None)
+    tip = tip.edges(">Z").fillet(1)
+    tip = tip.rotate((0, 0, 0), axis, np.degrees(angle)).translate(end)
+    return front.union(bend).union(tip)
+
+
 def glasses():
     seat = FACE + DEPTH
     rear = seat + BACK
@@ -161,37 +226,11 @@ def glasses():
         .sweep(curve)
     )
     frame = panel(EYE, rear).union(bridge).union(panel(-EYE, 5.5))
-    assert ARM_R - BORE / 2 >= 1.8
-    start = rear - 5
-    cx = SPAN / 2 - ARM_R
-
-    def tube(sign, r, inner=False):
-        # Tangent circular bend in a tilted plane gives a constant normal wall.
-        origin = (sign * cx, EAR_Y, start + (7 if inner else 0))
-        bend = (sign * cx, EAR_Y, start + ARM * 0.56)
-        # Solve for the projected reach that preserves the specified centreline length.
-        low, high = 0, ARM * 0.44
-        for _ in range(32):
-            reach = (low + high) / 2
-            end = (sign * (cx - WRAP), EAR_Y - DROP, bend[2] + reach)
-            if cq.Edge.makeTangentArc(bend, (0, 0, 1), end).Length() < ARM * 0.44:
-                low = reach
-            else:
-                high = reach
-        line = cq.Edge.makeLine(origin, bend)
-        arc = cq.Edge.makeTangentArc(bend, (0, 0, 1), end)
-        path = cq.Wire.assembleEdges([line, arc])
-        return WP(origin=origin).circle(r).sweep(path)
-
+    cx = SPAN / 2 - ARM_THICK / 2
     for sign in (-1, 1):
-        arm = tube(sign, ARM_R).edges(">Z").fillet(0.55 if sign == 1 else EDGE)
-        # Rounded endpiece tying the temple into the outer rim.
-        link = (
-            block(sign * (cx - 3), EAR_Y, 1, 16, 13, 9, 5).edges("not |Z").fillet(EDGE)
-        )
-        frame = frame.union(link).union(arm)
-    frame = frame.cut(tube(1, BORE / 2, True))
-    frame = frame.cut(block(cx - 5, EAR_Y, start + 5, 12, NOTCH, 9, 1))
+        arm = temple(sign).translate((sign * cx, EAR_Y, rear - 5))
+        link = block(sign * (SPAN / 2 - 8), EAR_Y, 1, 16, 11, 9, 4)
+        frame = frame.union(link.edges("not |Z").fillet(EDGE)).union(arm)
     frame = frame.cut(block(EYE, 0, FACE, WINDOW, HEIGHT, rear, RADIUS))
     frame = frame.cut(WP(origin=(EYE, 0, -1)).circle(APERTURE / 2).extrude(FACE + 2))
     cover = block(EYE, 0, seat, WINDOW - 2 * FIT, HEIGHT - 2 * FIT, BACK, RADIUS - FIT)
